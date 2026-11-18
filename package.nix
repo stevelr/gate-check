@@ -428,6 +428,11 @@ let
     # trails it (biome notes a schema that differs from its own version).
     "$schema" = "https://biomejs.dev/schemas/${biome.version}/schema.json";
     plugins = [ ];
+    # Must stay true. `gate lsp biome` hands biome this file as its
+    # configurationPath, which makes it override a biome.json at the repo root;
+    # biome silently ignores a configurationPath file with root = false and
+    # falls back to its defaults.
+    root = true;
     # No VCS integration: biome resolves its VCS root to the folder holding this
     # config (./.gate, or the nix store path for the built-in), and with
     # useIgnoreFile it hard-errors there with "couldn't find an ignore file".
@@ -447,6 +452,9 @@ let
     json.formatter.indentStyle = "space";
     css.formatter.enabled = true;
     css.formatter.indentStyle = "tab";
+    # Accept Tailwind v4 at-rules (@theme, @utility, @apply, ...) instead of
+    # reporting "Tailwind-specific syntax is disabled".
+    css.parser.tailwindDirectives = true;
     # Off deliberately: html/htm are routed to dprint's markup_fmt because
     # biome's html formatter is not idempotent (see the dprint includes above).
     html.formatter.enabled = false;
