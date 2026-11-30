@@ -1,17 +1,32 @@
 #!/usr/bin/env python3
 """gate - ci formatter and linter
 
-  gate fmt    [-d DIR] [paths...]   format in place (default: whole repo)
-  gate check  [-d DIR] [--format] [--lint] [--portability] [paths...]
+  gate fmt    [-r ROOT] [-d DIR] [paths...]
+                                    format in place (default: . down)
+  gate check  [-r ROOT] [-d DIR] [--format] [--lint] [--portability] [paths...]
                                     check formatting, lints and portability
                                     (read-only); the flags pick parts (default: all)
-  gate lint   [-d DIR] [paths...]   linters only
+  gate lint   [-r ROOT] [-d DIR] [paths...]
+                                    linters only
   gate format ...                   alias for fmt
   gate pipe   [-d DIR] <name>       stdin -> stdout; <name> picks formatter
-  gate gen    [-f] [-d DIR]         write portable default configs to ./.gate
+  gate gen    [-f] [-r ROOT] [-d DIR]
+                                    write portable default configs to .gate in
+                                    the project root (else ./.gate)
   gate which  TOOL... | --all       path of each tool gate runs (--all: every tool)
   gate lsp    biome                 gate's biome as an editor language server
                                     (stdio), using the repo's .gate/biome.json
+  gate [COMMAND ...] -h | --help    this help (anywhere before a `--`)
+
+Project root (fmt | check | lint | gen):
+  The project root is -r/--root ROOT (it must hold a .gate dir), else the
+  nearest directory holding .gate, .jj or .git, searching up from $PWD and
+  giving up at $HOME, at a directory named tmp, or at /. Its .gate, if any,
+  is the config dir (step 3 below); a root without one uses steps 4-5.
+  gate runs the tools from the root, but checks only what was named from
+  $PWD: no paths means ".". So in ROOT/docs, `gate check` is `gate check
+  docs` run in ROOT. Paths and -d DIR stay relative to $PWD. With no root
+  found, gate runs in $PWD and searches up for .gate as below.
 
 At run time (fmt | check | pipe) gate compiles the resolved config into an
 "effective" config under a per-(config,gate-version) CACHE dir, so repeated
@@ -20,9 +35,10 @@ invocations reuse it instead of regenerating.
 Config resolution (check | fmt | lint | pipe):
   The effective dprint.json, treefmt.toml, biome.json, ruff.toml and
   clippy.toml are each resolved independently, in this order:
-   1. -d/--dir DIR         (must exist, else error)
+   1. -d/--dir DIR         (must exist, else error; -d "" or -d /dev/null
+                           skips every config dir: built-in defaults only)
    2. $GATE_CONFIG         (must exist, else error)
-   3. nearest ./.gate walking up from $PWD
+   3. the project root's .gate (pipe, or no root: nearest .gate up from $PWD)
    4. $XDG_CONFIG_HOME/gate
    5. the built-in defaults baked into this gate
 A file absent from the chosen dir falls back to the built-in default.
@@ -203,6 +219,9 @@ class Gate:
         self.failed: list[str] = []
         self.tmpdirs: list[str] = []
         self.dir_opt = ""
+        self.builtin_only = False  # -d "" or -d /dev/null
+        self.root_opt = ""
+        self.root = ""  # the project root, once enter_root() has run
         self.force = False
         self.pos: list[str] = []
         self.only: set[str] = set()  # check --format | --lint | --portability
@@ -268,7 +287,8 @@ class Gate:
     # ---- option parsing ----------------------------------------------------
 
     def parse_opts(self, args: list[str]) -> None:
-        self.dir_opt, self.force, self.pos, self.only = "", False, [], set()
+        self.dir_opt, self.root_opt, self.force, self.pos, self.only = "", "", False, [], set()
+        self.builtin_only = False
         i = 0
         while i < len(args):
             a = args[i]
@@ -276,9 +296,16 @@ class Gate:
                 i += 1
                 if i >= len(args):
                     self.die("-d/--dir requires an argument")
-                self.dir_opt = args[i]
+                self.set_dir(args[i])
             elif a.startswith("--dir="):
-                self.dir_opt = a[len("--dir=") :]
+                self.set_dir(a[len("--dir=") :])
+            elif a in ("-r", "--root"):
+                i += 1
+                if i >= len(args):
+                    self.die("-r/--root requires an argument")
+                self.root_opt = args[i]
+            elif a.startswith("--root="):
+                self.root_opt = a[len("--root=") :]
             elif a in ("-f", "--force"):
                 self.force = True
             elif a in ("--format", "--lint", "--portability"):
@@ -292,12 +319,47 @@ class Gate:
                 self.pos.append(a)
             i += 1
 
+    def set_dir(self, d: str) -> None:
+        """-d DIR; "" or /dev/null means no config dir: the built-in defaults."""
+        self.builtin_only = d in ("", os.devnull)
+        self.dir_opt = "" if self.builtin_only else d
+
+    # ---- project root ------------------------------------------------------
+
+    def enter_root(self) -> None:
+        """Run from the project root: -r/--root (which must hold .gate), else
+        the nearest directory holding .gate, .jj or .git. The files checked stay
+        those named from the invoking directory: no paths means ".", rebased
+        onto the root, so `gate check` in root/docs is `gate check docs` in
+        root. -d and a relative $GATE_CONFIG also stay relative to it. With no
+        root found, gate runs where it was invoked, as before."""
+        orig = self.cwd
+        if self.root_opt:
+            root = os.path.abspath(self.path_of(self.root_opt))
+            if not os.path.isdir(os.path.join(root, ".gate")):
+                self.die(f"-r/--root {self.root_opt}: no .gate directory there")
+        else:
+            root = find_root(orig, self.env.get("HOME", ""))
+            if root is None:
+                return
+        if not self.pos and orig != root:
+            self.pos = ["."]
+        self.pos = [os.path.relpath(self.path_of(p), root) for p in self.pos]
+        if self.dir_opt:
+            self.dir_opt = self.path_of(self.dir_opt)
+        gc = self.env.get("GATE_CONFIG", "")
+        if gc:
+            self.env["GATE_CONFIG"] = self.path_of(gc)
+        self.cwd = self.root = root
+
     # ---- config resolution -------------------------------------------------
 
     def path_of(self, p: str) -> str:
         return p if os.path.isabs(p) else os.path.join(self.cwd, p)
 
     def resolve_cfg_dir(self) -> str:
+        if self.builtin_only:
+            return ""
         if self.dir_opt:
             if not os.path.isdir(self.path_of(self.dir_opt)):
                 self.die(f"config dir not found: {self.dir_opt}")
@@ -307,7 +369,11 @@ class Gate:
             if not os.path.isdir(self.path_of(gc)):
                 self.die(f"GATE_CONFIG dir not found: {gc}")
             return gc
-        d = self.cwd
+        # With a project root, only its own .gate counts: a repo without one
+        # uses the defaults, never a .gate from a directory above it.
+        d = "" if self.root else self.cwd
+        if self.root and os.path.isdir(os.path.join(self.root, ".gate")):
+            return os.path.join(self.root, ".gate")
         while d:
             if os.path.isdir(os.path.join(d, ".gate")):
                 return os.path.join(d, ".gate")
@@ -433,6 +499,8 @@ class Gate:
         return True
 
     def gen(self) -> int:
+        if self.builtin_only:
+            self.die("gen: -d needs a directory to write to")
         outdir = self.dir_opt or "./.gate"
         try:
             os.makedirs(self.path_of(outdir), exist_ok=True)
@@ -773,7 +841,9 @@ class Gate:
     # ---- lint --------------------------------------------------------------
 
     def repo_root(self) -> str:
-        """The nearest directory holding .gate, .git or .jj."""
+        """The project root, else the nearest directory holding .gate, .git or .jj."""
+        if self.root:
+            return self.root
         d = self.cwd
         while True:
             if (
@@ -1020,12 +1090,20 @@ class Gate:
     def main(self, argv: list[str]) -> int:
         cmd = argv[0] if argv else ""
         args = argv[1:]
+        before_dashdash = argv[: argv.index("--")] if "--" in argv else argv
+        if "-h" in before_dashdash or "--help" in before_dashdash:
+            cmd = "help"
         if cmd in ("fmt", "format", "pipe", "check", "lint", "gen"):
             self.parse_opts(args)
             if self.only and cmd != "check":
                 self.die(
                     f"--{', --'.join(sorted(self.only))}: only `gate check` takes these flags"
                 )
+            if cmd == "pipe":
+                if self.root_opt:
+                    self.die("-r/--root: `gate pipe` does not take a root")
+            else:
+                self.enter_root()
         if cmd in ("fmt", "format"):
             self.compile_config()
             if self.fmt_tree(self.pos) != 0:
@@ -1182,6 +1260,26 @@ def lsp_relay(argv: list[str], env: dict, cwd: str, cfg: str) -> int:
     rc = proc.wait()
     reader.join(timeout=5)
     return rc
+
+
+ROOT_MARKERS = (".gate", ".jj", ".git")
+
+
+def find_root(start: str, home: str) -> str | None:
+    """The nearest directory from ``start`` upward holding .gate, .jj or .git.
+    None once the search reaches $HOME, a directory named tmp, or /."""
+    stops = {"/"}
+    if home:
+        stops |= {os.path.abspath(home), os.path.realpath(home)}
+    d = os.path.abspath(start)
+    while d not in stops and os.path.basename(d) != "tmp":
+        if any(os.path.exists(os.path.join(d, m)) for m in ROOT_MARKERS):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            break
+        d = parent
+    return None
 
 
 def batches(items: list[str], budget: int) -> list[list[str]]:

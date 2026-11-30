@@ -669,6 +669,162 @@ class CheckParts(Base):
         self.assertEqual([c[0] for c in calls], ["shellcheck", "typos"])
 
 
+class ProjectRoot(Base):
+    def test_find_root_takes_the_nearest_marker(self) -> None:
+        deep = self.repo / "a" / "b"
+        deep.mkdir(parents=True)
+        home = str(self.tmp / "home")
+        self.assertIsNone(gate.find_root(str(deep), home))
+        for marker in (".git", ".jj", ".gate"):
+            with self.subTest(marker=marker):
+                (self.repo / marker).mkdir()
+                self.assertEqual(gate.find_root(str(deep), home), str(self.repo))
+                (self.repo / "a" / marker).mkdir()
+                self.assertEqual(gate.find_root(str(deep), home), str(self.repo / "a"))
+                (self.repo / marker).rmdir()
+                (self.repo / "a" / marker).rmdir()
+        (self.repo / ".git").write_text("gitdir: elsewhere\n")  # worktree: a file
+        self.assertEqual(gate.find_root(str(deep), home), str(self.repo))
+
+    def test_find_root_stops_at_home_tmp_and_slash(self) -> None:
+        (self.tmp / ".git").mkdir()  # above every stop below: never reached
+        home = self.tmp / "home"
+        (home / "x").mkdir(parents=True)
+        (home / ".git").mkdir()
+        self.assertIsNone(gate.find_root(str(home / "x"), str(home)))
+        (self.repo / "tmp" / "y").mkdir(parents=True)
+        self.assertIsNone(gate.find_root(str(self.repo / "tmp" / "y"), ""))
+        self.assertIsNone(gate.find_root("/", ""))
+
+    def run_main(self, cwd: Path, *argv: str) -> tuple[gate.Gate, list, int, str]:
+        g = self.gate()
+        g.cwd = str(cwd)
+        calls: list = []
+        g.compile_config = lambda: None
+        g.check_fmt = lambda paths: calls.append(("format", g.cwd, paths)) or 0
+        g.lint = lambda paths, linters=True, port=True: (
+            calls.append(("lint", g.cwd, paths)) or 0
+        )
+        g.fmt_tree = lambda paths: calls.append(("fmt", g.cwd, paths)) or 0
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(gate.Exit) as caught:
+            g.main(list(argv))
+        return g, calls, caught.exception.code, err.getvalue()
+
+    def test_docs_alone_is_docs_from_the_root(self) -> None:
+        (self.repo / ".jj").mkdir()
+        docs = self.repo / "docs"
+        docs.mkdir()
+        root = str(self.repo)
+        _, from_docs, rc, _ = self.run_main(docs, "check")
+        _, from_root, _, _ = self.run_main(self.repo, "check", "docs")
+        want = [("format", root, ["docs"]), ("lint", root, ["docs"])]
+        self.assertEqual((from_docs, rc), (want, 0))
+        self.assertEqual(from_root, want)
+        _, calls, _, _ = self.run_main(self.repo, "fmt")
+        self.assertEqual(calls, [("fmt", root, [])])  # the whole repo
+        _, calls, _, _ = self.run_main(docs, "check", "--format", "x.md", ".")
+        self.assertEqual(calls, [("format", root, ["docs/x.md", "docs"])])
+        _, calls, _, _ = self.run_main(docs, "lint", str(docs / "y.sh"))
+        self.assertEqual(calls, [("lint", root, ["docs/y.sh"])])
+        g, _, _, _ = self.run_main(docs, "fmt", "-d", "cfg")
+        self.assertEqual((g.dir_opt, g.repo_root()), (str(docs / "cfg"), root))
+
+    def test_the_roots_gate_dir_is_the_config_and_only_its_own(self) -> None:
+        (self.repo / ".gate").mkdir()  # above the inner repo: not its config
+        inner = self.repo / "inner"
+        (inner / ".git").mkdir(parents=True)
+        g, _, _, _ = self.run_main(inner, "fmt")
+        self.assertEqual((g.root, g.resolve_cfg_dir()), (str(inner), ""))
+        xdg = self.tmp / "home" / ".config" / "gate"
+        xdg.mkdir(parents=True)
+        self.assertEqual(g.resolve_cfg_dir(), str(xdg))
+        (inner / ".gate").mkdir()
+        self.assertEqual(g.resolve_cfg_dir(), str(inner / ".gate"))
+
+    def test_root_flag_names_the_dir_holding_gate(self) -> None:
+        (self.repo / ".git").mkdir()
+        other = self.tmp / "other"
+        (other / ".gate").mkdir(parents=True)
+        (other / "in").mkdir()
+        for flag in (["-r", "../other"], ["--root=../other"], ["--root", str(other)]):
+            with self.subTest(flag=flag):
+                g, calls, rc, _ = self.run_main(self.repo, "fmt", *flag, "../other/in")
+                self.assertEqual((calls, rc), ([("fmt", str(other), ["in"])], 0))
+                self.assertEqual(g.resolve_cfg_dir(), str(other / ".gate"))
+        _, calls, rc, _ = self.run_main(other / "in", "check", "--lint", "-r", "..")
+        self.assertEqual((calls, rc), ([("lint", str(other), ["in"])], 0))
+
+    def test_root_flag_without_gate_dir_is_an_error(self) -> None:
+        (self.repo / ".git").mkdir()
+        for root in ("nope", "."):
+            with self.subTest(root=root):
+                _, calls, rc, err = self.run_main(self.repo, "check", "-r", root)
+                self.assertEqual((calls, rc), ([], 2))
+                self.assertIn(f"-r/--root {root}: no .gate directory there", err)
+        self.assertEqual(self.exit_code(self.gate().parse_opts, ["-r"]), 2)
+        self.assertEqual(self.exit_code(self.gate().main, ["pipe", "-r", ".", "a.md"]), 2)
+
+    def test_no_root_found_runs_where_invoked(self) -> None:
+        sub = self.repo / "sub"
+        sub.mkdir()
+        g, calls, rc, err = self.run_main(sub, "check", "--format")
+        self.assertEqual((calls, rc, g.root), ([("format", str(sub), [])], 0, ""))
+        self.assertNotIn("root", err)
+
+
+class BuiltinOnly(Base):
+    def test_an_empty_or_null_dir_skips_every_config_dir(self) -> None:
+        (self.repo / ".gate").mkdir()
+        (self.tmp / "home" / ".config" / "gate").mkdir(parents=True)
+        write(self.repo / ".gate" / "ruff.toml", "line-length = 1\n")
+        for args in (["-d", ""], ["--dir="], ["-d", "/dev/null"], ["--dir", "/dev/null"]):
+            with self.subTest(args=args):
+                g = self.gate(GATE_CONFIG=str(self.repo / ".gate"))
+                g.parse_opts(args)
+                self.assertEqual((g.builtin_only, g.dir_opt), (True, ""))
+                self.assertEqual(g.resolve_cfg_dir(), "")
+                self.assertEqual(g.resolve_file(g.resolve_cfg_dir(), "ruff.toml", "B"), "B")
+        g = self.gate()
+        g.parse_opts(["-d", "", "-d", "cfg"])  # the last -d wins
+        self.assertEqual((g.builtin_only, g.dir_opt), (False, "cfg"))
+
+    def test_gen_refuses_it(self) -> None:
+        g = self.gate()
+        g.parse_opts(["-d", ""])
+        self.assertEqual(self.exit_code(g.gen), 2)
+        self.assertFalse((self.repo / ".gate").exists())
+
+
+class Help(Base):
+    def test_h_and_help_work_after_any_command(self) -> None:
+        for argv in (
+            ["-h"],
+            ["--help"],
+            ["check", "-h"],
+            ["fmt", "--help"],
+            ["check", "--format", "x", "-h"],
+            ["lsp", "-h"],
+            ["which", "--help"],
+            ["frob", "-h"],
+            ["pipe", "-h"],
+        ):
+            with self.subTest(argv=argv):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(self.gate().main(argv), 0)
+                self.assertTrue(out.getvalue().startswith("gate - ci formatter and linter"))
+
+    def test_after_dashdash_it_is_a_path(self) -> None:
+        g = self.gate()
+        calls: list = []
+        g.compile_config = lambda: None
+        g.fmt_tree = lambda paths: calls.append(paths) or 0
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(gate.Exit):
+            g.main(["fmt", "--", "-h"])
+        self.assertEqual(calls, [["-h"]])
+
+
 class Dispatch(Base):
     def test_version_help_and_unknown_command(self) -> None:
         out = io.StringIO()
